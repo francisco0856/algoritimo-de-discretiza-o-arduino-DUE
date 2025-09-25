@@ -1,0 +1,148 @@
+
+/* =========================
+   Autor: Francisco Ferreira Filho
+   Versão 1.0
+   25/09/2025
+   ========================= */
+
+#include <DueTimer.h>
+
+/* =========================
+   Configurações gerais
+   ========================= */
+#define DAC_PIN   DAC0
+#define FS_HZ     20    // frequência da interrupção (Hz)
+
+
+#define DAC_MIN 0.534f  //offset do arduino, valor lido quando analogWrite(DAC_PIN, 0);
+#define DAC_MAX 2.72f   //valor maximo do arduino, valor lido quando analogWrite(DAC_PIN, 4095);
+
+/* =========================
+   Escalas e entrada
+   ========================= */
+
+#define ASTEP_V   1.f   // step de entrada (regime fixo 1.5 V pois há um offset de 0.5)
+#define DAC_FULLSCALE 2.72f  // limite físico do DAC
+
+/* ===========================================================
+   COEFICIENTES
+   - Esses números (a1, a2, b1, b2) já foram calculados antes
+     (ex.: MATLAB/Python) para o sistema desejado e para a 
+     frequência de amostragem escolhida (FS_HZ).
+
+   - Como usar:
+       * Coloque aqui os coeficientes que representam o 
+         comportamento do seu sistema.
+       * Eles entram direto na equação a diferenças:
+
+         y[n] = a1*y[n-1] + a2*y[n-2]
+              + b1*x[n-1] + b2*x[n-2]
+
+       * Se o seu sistema for de 2ª ordem → use a1, a2, b1, b2.
+       * Se for de 1ª ordem → use só a1 e b1, e ignore a2, b2.
+          - Condição obrigatória:
+       * O sistema deve ter ganho em regime permanente (DC gain) 
+         menor ou igual a 1.
+         → Isso garante que, aplicando um degrau de entrada de 1.5 V,
+           a saída final nunca ultrapasse 1.5 V em regime.
+         → Overshoot temporário é permitido em até 150%, mas o valor final 
+           deve sempre ser ≤ 1.
+   =========================================================== */
+const float a1 =  1.7066f;
+const float a2 = -0.81873f;
+const float b1 =  0.057935f;
+const float b2 =  0.054184f;
+
+volatile uint16_t lastDac = 0;
+volatile bool started = false;
+
+// Estados do sistema
+volatile float y_km1 = 0.0f;
+volatile float y_km2 = 0.0f;
+volatile float x_km1 = 0.0f;
+volatile float x_km2 = 0.0f;
+
+static inline uint16_t voltToDac(float v);
+
+void setup() {
+  Serial.begin(115200);
+  analogWriteResolution(12);   
+
+  const uint32_t period_us = 1000000UL / FS_HZ;
+  Timer3.attachInterrupt(onTick).setPeriod(period_us).start();
+
+  analogWrite(DAC_PIN, 0);
+}
+
+void loop() {
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+
+    if (cmd.equalsIgnoreCase("start")) {
+      started = true;
+      Serial.println(">>> STEP iniciado (regime 1.5 V)!");
+    }
+    else if (cmd.equalsIgnoreCase("stop")) {
+      started = false;
+      Serial.println(">>> STEP interrompido (mantém estados).");
+    }
+    else if (cmd.equalsIgnoreCase("off")) {
+      started = false;
+
+      // Zera estados e força DAC = 0
+      y_km1 = y_km2 = 0.0f;
+      x_km1 = x_km2 = 0.0f;
+      lastDac = 0;
+      analogWrite(DAC_PIN, 0);
+
+      Serial.println(">>> Sistema reiniciado (DAC = 0 V).");
+    }
+  }
+}
+
+ // Interrupção (FS_HZ)
+void onTick() {
+  // Entrada: 0 V até "start"
+  const float x_k = started ? ASTEP_V : 0.0f;
+/* ===========================================================
+   Aqui você coloca a sua equação a diferenças (modelo discreto).
+
+   - Essa equação descreve como a saída atual do sistema (y[n]) 
+     depende das saídas passadas (y[n-1], y[n-2], ...) e das 
+     entradas passadas (x[n-1], x[n-2], ...).
+
+   - Exemplo para um sistema de segunda ordem:
+       y[n] = a1*y[n-1] + a2*y[n-2] + b1*x[n-1] + b2*x[n-2]
+
+   - Exemplo para um sistema de PRIMEIRA ORDEM:
+       y[n] = a1*y[n-1] + b1*x[n-1]
+
+   - Se o seu sistema for de primeira ordem, use apenas y[n-1] e x[n-1]
+     e não utilize as variáveis com índice "m2" (y_km2, x_km2).  
+   =========================================================== */
+  // Implementação da equação a diferenças:
+  const float y_n = a1 * y_km1 + a2 * y_km2
+                  + b1 * x_km1 + b2 * x_km2;
+
+  // Atualiza estados
+  y_km2 = y_km1;  y_km1 = y_n;
+  x_km2 = x_km1;  x_km1 = x_k;
+
+  // Envia ao DAC 
+  const uint16_t code = voltToDac(y_n);
+  analogWrite(DAC_PIN, code);
+  lastDac = code;
+}
+
+/* =========================
+   Utilitário 
+   ========================= */
+static inline uint16_t voltToDac(float v) {
+  if (v < 0.0f)       v = 0.0f;
+  if (v > DAC_FULLSCALE) v = DAC_FULLSCALE;
+  const float frac = v / (DAC_FULLSCALE-DAC_MIN);
+  uint32_t code = (uint32_t)(frac * 4095.0f + DAC_MIN);
+  if (code > 4095u) code = 4095u;
+  return (uint16_t)code;
+}
